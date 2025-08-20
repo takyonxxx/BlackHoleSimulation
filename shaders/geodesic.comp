@@ -1,0 +1,184 @@
+#version 430 core
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(rgba8, binding = 0) uniform writeonly image2D outputImage;
+
+layout(std140, binding = 1) uniform CameraUBO {
+    vec3 cameraPos;
+    float _pad0;
+    vec3 cameraRight;
+    float _pad1;
+    vec3 cameraUp;
+    float _pad2;
+    vec3 cameraForward;
+    float _pad3;
+    float tanHalfFov;
+    float aspect;
+    bool moving;
+    int _pad4;
+};
+
+layout(std140, binding = 2) uniform DiskUBO {
+    float diskInnerRadius;
+    float diskOuterRadius;
+    float numRays;
+    float diskThickness;
+};
+
+layout(std140, binding = 3) uniform ObjectsUBO {
+    int numObjects;
+    float _pad5, _pad6, _pad7;
+    vec4 posRadius[16];
+    vec4 color[16];
+    float mass[16];
+};
+
+const float c = 299792458.0;
+const float G = 6.67430e-11;
+const float PI = 3.14159265359;
+const int MAX_STEPS = 1000;
+const float STEP_SIZE = 1e9;
+const float EVENT_HORIZON_THRESHOLD = 1.1;
+
+// Calculate Schwarzschild radius
+float schwarzschildRadius(float mass) {
+    return 2.0 * G * mass / (c * c);
+}
+
+// Geodesic integration using simplified Schwarzschild metric
+vec3 geodesicStep(vec3 pos, vec3 vel, float mass, float dt) {
+    float r = length(pos);
+    float rs = schwarzschildRadius(mass);
+    
+    if (r <= rs * EVENT_HORIZON_THRESHOLD) {
+        return vec3(0.0); // Absorbed by black hole
+    }
+    
+    // Simplified gravitational acceleration
+    float factor = G * mass / (r * r * r);
+    vec3 acceleration = -factor * pos;
+    
+    // Add relativistic corrections
+    float gamma = 1.0 / sqrt(1.0 - dot(vel, vel) / (c * c));
+    acceleration *= (1.0 + 3.0 * rs / (2.0 * r)) * gamma;
+    
+    return acceleration;
+}
+
+// Calculate ray direction from screen coordinates
+vec3 rayDirection(vec2 screenPos) {
+    vec2 ndc = screenPos * 2.0 - 1.0;
+    ndc.x *= aspect;
+    vec3 rayDir = normalize(cameraForward + ndc.x * tanHalfFov * cameraRight + ndc.y * tanHalfFov * cameraUp);
+    return rayDir;
+}
+
+// Accretion disk color based on temperature
+vec3 accretionDiskColor(vec3 pos, float temperature) {
+    // Temperature-based color (simplified blackbody radiation)
+    float t = clamp(temperature / 10000.0, 0.0, 1.0);
+    
+    vec3 coldColor = vec3(1.0, 0.3, 0.1);  // Red-orange
+    vec3 hotColor = vec3(0.7, 0.9, 1.0);   // Blue-white
+    
+    return mix(coldColor, hotColor, t);
+}
+
+// Main raytracing function with gravitational lensing
+vec3 raytrace(vec3 origin, vec3 direction) {
+    vec3 pos = origin;
+    vec3 vel = direction * c;
+    vec3 color = vec3(0.0);
+    
+    float totalTime = 0.0;
+    const float maxTime = 1e-3; // Max simulation time
+    
+    // Find black hole (assumes first object is the black hole)
+    vec3 blackHolePos = vec3(0.0);
+    float blackHoleMass = 8.54e36;
+    
+    if (numObjects > 0) {
+        blackHolePos = posRadius[0].xyz;
+        blackHoleMass = mass[0];
+    }
+    
+    float rs = schwarzschildRadius(blackHoleMass);
+    
+    for (int step = 0; step < MAX_STEPS && totalTime < maxTime; ++step) {
+        float dt = STEP_SIZE / c;
+        
+        // Check if we hit the event horizon
+        float distToBlackHole = length(pos - blackHolePos);
+        if (distToBlackHole <= rs * EVENT_HORIZON_THRESHOLD) {
+            return vec3(0.0, 0.0, 0.0); // Black hole absorption
+        }
+        
+        // Check intersection with accretion disk
+        if (distToBlackHole >= diskInnerRadius && distToBlackHole <= diskOuterRadius) {
+            float diskY = pos.y - blackHolePos.y;
+            if (abs(diskY) < diskThickness) {
+                // We're in the accretion disk
+                float diskRadius = length(pos.xz - blackHolePos.xz);
+                float temperature = 50000.0 / pow(diskRadius / rs, 0.75); // Simplified temperature model
+                float intensity = 1.0 - smoothstep(diskInnerRadius, diskOuterRadius, diskRadius);
+                
+                vec3 diskColor = accretionDiskColor(pos, temperature);
+                return diskColor * intensity;
+            }
+        }
+        
+        // Check intersection with other objects
+        for (int i = 1; i < numObjects && i < 16; ++i) {
+            vec3 objPos = posRadius[i].xyz;
+            float objRadius = posRadius[i].w;
+            
+            if (length(pos - objPos) < objRadius) {
+                // Hit object
+                float dist = length(pos - objPos);
+                float intensity = 1.0 - (dist / objRadius);
+                return color[i].rgb * intensity;
+            }
+        }
+        
+        // Gravitational lensing - integrate geodesic
+        vec3 acceleration = geodesicStep(pos - blackHolePos, vel, blackHoleMass, dt);
+        
+        // Update position and velocity
+        vel += acceleration * dt;
+        pos += vel * dt;
+        totalTime += dt;
+        
+        // Check if ray escaped to infinity
+        if (length(pos) > 1e13) {
+            break;
+        }
+    }
+    
+    // Background stars
+    float starNoise = fract(sin(dot(direction.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    if (starNoise > 0.9995) {
+        float brightness = (starNoise - 0.9995) * 200.0;
+        return vec3(brightness);
+    }
+    
+    // Cosmic microwave background
+    return vec3(0.01, 0.01, 0.02);
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outputImage);
+    
+    if (coord.x >= size.x || coord.y >= size.y) return;
+    
+    vec2 uv = vec2(coord) / vec2(size);
+    vec3 rayDir = rayDirection(uv);
+    
+    vec3 finalColor = raytrace(cameraPos, rayDir);
+    
+    // Tone mapping and gamma correction
+    finalColor = finalColor / (finalColor + vec3(1.0));
+    finalColor = pow(finalColor, vec3(1.0/2.2));
+    
+    imageStore(outputImage, coord, vec4(finalColor, 1.0));
+}
